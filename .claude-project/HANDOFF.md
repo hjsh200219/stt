@@ -38,5 +38,5 @@ Actual library verification needs a local recording, not another code change.
 
 ## Files Touched
 
-- `scripts/sources/apple/import.py`, `skills/apple/SKILL.md`, `tests/test_apple.py`
+- `rust/stt-apple/` (v0.5.0 Rust importer, replaced `scripts/sources/apple/import.py`), `skills/apple/SKILL.md`
 - `README.md`, `.gitignore`, `.claude-plugin/{plugin,marketplace}.json`
