@@ -296,16 +296,18 @@ class SyncTests(AppleTestCase):
                 apple.sync([audio], self.base / "out", "org/model", settle=0,
                            python=self.make_python())
 
-    def test_sync_records_engine_and_retranscribes_when_engine_changes(self):
+    def test_sync_records_engine_and_keeps_note_when_only_engine_changes(self):
         audio = self.touch_audio("memo.m4a")
         out = self.base / "out"
 
         with mock.patch.object(apple, "transcribe", side_effect=[[(0, "첫째")], [(0, "둘째")]]) as transcribe:
             first = self.sync([audio], out=out, model="org/model-a")
             second = self.sync([audio], out=out, model="org/model-b")
+            third = self.sync([audio], out=out, model="org/model-b", force=True)
 
+        self.assertEqual(second["skipped"], [str(audio)])
         self.assertEqual(transcribe.call_count, 2)
-        text = Path(second["imported"][0]).read_text(encoding="utf-8")
+        text = Path(third["imported"][0]).read_text(encoding="utf-8")
         self.assertIn('transcriber: "cohere-transcribe-2"', text)
         self.assertIn('model: "org/model-b"', text)
         self.assertIn("둘째", text)
@@ -333,6 +335,22 @@ class SyncTests(AppleTestCase):
         self.assertEqual(len(result["imported"]), 1)
         self.assertEqual(result["skipped"], [str(second)])
         self.assertEqual(transcribe.call_count, 1)
+
+
+    def test_sync_keeps_note_made_elsewhere_by_older_engine(self):
+        # Same audio imported on another Mac (other path, older engine): keep that note.
+        old_mac = self.touch_audio("other-mac/memo.m4a", b"same")
+        this_mac = self.touch_audio("this-mac/memo.m4a", b"same")
+        out = self.base / "out"
+
+        with mock.patch.object(apple, "transcribe", return_value=[(0, "옛 엔진")]):
+            self.sync([old_mac], out=out, model="old/engine")
+        with mock.patch.object(apple, "transcribe", return_value=[(0, "새 엔진")]) as transcribe:
+            result = self.sync([this_mac], out=out, model="new/engine")
+
+        self.assertEqual(result["skipped"], [str(this_mac)])
+        transcribe.assert_not_called()
+        self.assertEqual(len(list(out.glob("apple-*.md"))), 1)
 
 
 class MainTests(AppleTestCase):

@@ -219,12 +219,14 @@ def sync(files, out, model, language='ko', timeout=7200, settle=60, force=False,
                     after = path.stat()
                     if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                         raise ValueError('복사 중 원본이 변경되어 보류합니다')
-                    if not force and old and old.get('sha256') == sha and old.get('engine') == signature and note.exists():
+                    # Same audio keeps its note even if the engine changed: old notes stay unless --force.
+                    if not force and old and old.get('sha256') == sha and note.exists():
                         results['skipped'].append(str(path))
                         continue
-                    # Identical exports under another name should not be transcribed again.
+                    # Identical audio under another path (other export or another Mac) already has
+                    # a note here: keep it, whatever engine made it. Use --force to add a new one.
                     duplicate = next((e for k, e in state['items'].items() if k != key
-                                      and e.get('sha256') == sha and e.get('engine') == signature
+                                      and e.get('sha256') == sha
                                       and (out / e['note']).is_file()), None)
                     if duplicate and not force:
                         results['skipped'].append(str(path))
