@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Read-only Apple Voice Memos / exported audio -> local whisper.cpp -> Markdown.
+"""Read-only Apple Voice Memos / exported audio -> local Cohere Transcribe 2 (MLX) -> Markdown.
 
-No iCloud API, login, remote transcription or automatic downloads. Apple library
+No iCloud API, login or remote transcription; only the model weights are fetched once. Apple library
 formats are private; only audio files are read. File dates are NOT recording dates.
 """
 import argparse
@@ -20,7 +20,11 @@ from datetime import datetime, timezone
 
 AUDIO = {'.m4a', '.qta', '.wav', '.mp3', '.aac', '.aiff', '.aif', '.flac', '.caf'}
 HOME = Path.home()
-DEFAULT_MODEL = HOME / '.local/share/stt/models/ggml-small.bin'
+DEFAULT_MODEL = 'nativ-community/cohere-transcribe-2.0-5bit'
+DEFAULT_PYTHON = HOME / '.local/share/stt/venv/bin/python'
+ENGINE = Path(__file__).resolve().parent / 'cohere_engine.py'
+TRANSCRIBER = 'cohere-transcribe-2'
+MIN_LINE = 15  # chars before a sentence end may close a transcript line
 DEFAULT_OUT = HOME / '.stt/apple/notes'
 
 
@@ -97,26 +101,53 @@ def run(command, timeout):
         raise ValueError(f'{Path(command[0]).name} 시간 초과; 원본·기존 노트 유지') from e
 
 
-def transcribe(audio, work, model, language, timeout):
-    wav, output = work / 'audio.wav', work / 'result'
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def lines_of(segment):
+    """Split one engine segment into sentence lines timed by their first word."""
+    words = segment.get('words')
+    if not words:
+        return [(segment['start'], segment['text'].strip())]
+    lines, current, start = [], [], None
+    for word in words:
+        if not isinstance(word, dict) or not isinstance(word.get('text'), str) or not number(word.get('start')):
+            raise ValueError('전사 결과 형식 오류')
+        text = word['text'].strip()
+        if not text:
+            continue
+        if not current:
+            start = word['start']
+        current.append(text)
+        joined = ' '.join(current)
+        if text[-1] in '.?!' and len(joined) >= MIN_LINE:
+            lines.append((start, joined))
+            current = []
+    if current:
+        lines.append((start, ' '.join(current)))
+    return lines
+
+
+def transcribe(audio, work, model, language, timeout, python=DEFAULT_PYTHON, mode='clean'):
+    wav, output = work / 'audio.wav', work / 'result.json'
     run(['ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
          '-i', str(audio), '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', str(wav)], timeout)
-    run(['whisper-cli', '-m', str(model), '-f', str(wav), '-l', language,
-         '-oj', '-of', str(output), '-np'], timeout)
-    data = json.loads(output.with_suffix('.json').read_text(encoding='utf-8'))
-    segments = data.get('transcription') if isinstance(data, dict) else None
+    run([str(python), str(ENGINE), '--model', str(model), '--audio', str(wav),
+         '--language', language, '--mode', mode, '--out', str(output)], timeout)
+    data = json.loads(output.read_text(encoding='utf-8'))
+    segments = data.get('segments') if isinstance(data, dict) else None
     if not isinstance(segments, list):
         raise ValueError('전사 결과 형식 오류')
     usable = []
     for segment in segments:
-        if not isinstance(segment, dict) or not isinstance(segment.get('text'), str) or not isinstance(segment.get('offsets'), dict):
+        if not isinstance(segment, dict) or not isinstance(segment.get('text'), str) or not number(segment.get('start')):
             raise ValueError('전사 결과 형식 오류')
-        text = segment.get('text', '').strip()
-        start = segment.get('offsets', {}).get('from')
-        if text:
-            if not isinstance(start, (int, float)) or start < 0:
+        for start, text in lines_of(segment):
+            if start < 0:
                 raise ValueError('전사 타임스탬프 오류')
-            usable.append((int(start), text))
+            if text:
+                usable.append((int(round(start * 1000)), text))
     if not usable:
         raise ValueError('인식된 음성이 없습니다; 완료 처리하지 않습니다')
     return usable
@@ -128,7 +159,7 @@ def render(path, sha, segments, model, language):
               'source_file': str(path), 'audio_sha256': sha,
               'file_modified_at': datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
               'imported_at': datetime.now(timezone.utc).isoformat(),
-              'transcriber': 'whisper.cpp', 'model': model.name, 'language': language}
+              'transcriber': TRANSCRIBER, 'model': str(model), 'language': language}
     lines = ['---'] + [f'{k}: {json.dumps(v, ensure_ascii=False)}' for k, v in fields.items()]
     lines += ['---', '', '# ' + title.replace('\n', ' ').replace('\r', ' '), '',
               '> 로컬 자동 전사입니다. 이름·숫자는 원음과 대조하세요. 화자 분리는 제공하지 않습니다.',
@@ -152,16 +183,16 @@ def load_state(path):
     return state
 
 
-def sync(files, out, model, language='ko', timeout=7200, settle=60, force=False):
+def sync(files, out, model, language='ko', timeout=7200, settle=60, force=False,
+         python=DEFAULT_PYTHON, mode='clean'):
     out = out.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
-    model = model.expanduser().resolve()
-    if not model.is_file():
-        raise ValueError(f'로컬 모델 없음: {model}; README의 최초 설치 안내를 확인하세요')
-    for tool in ('ffmpeg', 'whisper-cli'):
-        if not shutil.which(tool):
-            raise ValueError(f'{tool} 설치 필요; doctor로 확인하세요')
-    signature = f'{model}:{model.stat().st_size}:{model.stat().st_mtime_ns}:{language}'
+    python = Path(python).expanduser()
+    if not os.access(python, os.X_OK):
+        raise ValueError(f'전사 엔진 Python 없음: {python}; README의 최초 설치 안내를 확인하세요')
+    if not shutil.which('ffmpeg'):
+        raise ValueError('ffmpeg 설치 필요; doctor로 확인하세요')
+    signature = f'{TRANSCRIBER}:{model}:{language}:{mode}'
     results = {'imported': [], 'skipped': [], 'errors': []}
     with (out / '.apple-stt.lock').open('a') as lock:
         try:
@@ -198,7 +229,7 @@ def sync(files, out, model, language='ko', timeout=7200, settle=60, force=False)
                     if duplicate and not force:
                         results['skipped'].append(str(path))
                         continue
-                    segments = transcribe(snapshot, work, model, language, timeout)
+                    segments = transcribe(snapshot, work, model, language, timeout, python, mode)
                     if (path.stat().st_size, path.stat().st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
                         raise ValueError('전사 중 원본이 변경되어 보류합니다')
                     if note.exists() and (not old or digest(note) != old.get('note_sha256')):
@@ -221,7 +252,12 @@ def main():
     source.add_argument('--file', type=Path, help='단건 음성 파일')
     parser.add_argument('--all', action='store_true', help='발견한 전체 파일 (import 시 필수, --file은 제외)')
     parser.add_argument('--out', type=Path, default=Path(os.environ.get('APPLE_STT_OUT', DEFAULT_OUT)))
-    parser.add_argument('--model', type=Path, default=Path(os.environ.get('APPLE_STT_MODEL', DEFAULT_MODEL)))
+    parser.add_argument('--model', default=os.environ.get('APPLE_STT_MODEL', DEFAULT_MODEL),
+                        help='Hugging Face 모델 id 또는 로컬 MLX 모델 폴더')
+    parser.add_argument('--python', type=Path, default=Path(os.environ.get('APPLE_STT_PYTHON', DEFAULT_PYTHON)),
+                        help='mlx-audio 가 설치된 전용 venv 의 python')
+    parser.add_argument('--mode', choices=['clean', 'verbatim'], default='clean',
+                        help='clean: 군말·반복 정리(기본), verbatim: 들리는 그대로')
     parser.add_argument('--language', default='ko', help='ko 기본, 다국어 자동 감지는 auto')
     parser.add_argument('--timeout', type=int, default=7200, help='변환/전사 각각 최대 초')
     parser.add_argument('--settle-seconds', type=int, default=60)
@@ -237,13 +273,16 @@ def main():
             recording_count = len(discover(roots, explicit=bool(explicit)))
         except (OSError, ValueError) as exc:
             recording_count, source_error = 0, str(exc)
-        report = {'ffmpeg': shutil.which('ffmpeg'), 'whisper_cli': shutil.which('whisper-cli'),
-                  'model': str(args.model.expanduser()), 'model_exists': args.model.expanduser().is_file(),
+        python = args.python.expanduser()
+        engine_ready = os.access(python, os.X_OK) and subprocess.run(
+            [str(python), '-c', 'import mlx_audio.stt'], capture_output=True).returncode == 0
+        report = {'ffmpeg': shutil.which('ffmpeg'), 'engine': TRANSCRIBER, 'python': str(python),
+                  'mlx_audio': engine_ready, 'model': args.model,
                   'sources': [{'path': str(p), 'exists': p.expanduser().exists()} for p in roots],
                   'recording_count': recording_count, 'source_error': source_error,
                   'out': str(args.out.expanduser()), 'transcription': 'local-only'}
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report['ffmpeg'] and report['whisper_cli'] and report['model_exists'] and recording_count > 0 else 1
+        return 0 if report['ffmpeg'] and engine_ready and recording_count > 0 else 1
     files = discover(roots, explicit=bool(explicit))
     if not files:
         raise ValueError('녹음 파일 없음. Mac 음성 메모의 iCloud 동기화/다운로드를 확인하거나 --file / --input-dir로 내보낸 파일을 지정하세요. 권한 오류라면 실행 앱의 파일 접근 권한을 확인하세요.')
@@ -252,7 +291,8 @@ def main():
         return 0
     if not args.all and not args.file:
         parser.error('import는 --all 또는 --file을 명시하세요')
-    result = sync(files, args.out, args.model, args.language, args.timeout, args.settle_seconds, args.force)
+    result = sync(files, args.out, args.model, args.language, args.timeout, args.settle_seconds, args.force,
+                  args.python, args.mode)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 1 if result['errors'] else 0
 

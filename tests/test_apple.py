@@ -40,13 +40,18 @@ class AppleTestCase(unittest.TestCase):
         return path
 
     def make_model(self):
-        model = self.base / "ggml-small.bin"
-        model.write_bytes(b"model")
-        return model
+        return "org/model"
+
+    def make_python(self):
+        python = self.base / "venv-python"
+        python.write_text("#!/bin/sh\n", encoding="utf-8")
+        python.chmod(0o755)
+        return python
 
     def sync(self, files, out=None, model=None, settle=0, **kwargs):
         out = out or (self.base / "out")
         model = model or self.make_model()
+        kwargs.setdefault("python", self.make_python())
         with mock.patch.object(apple.shutil, "which", return_value="/usr/local/bin/tool"):
             return apple.sync(files, out, model, settle=settle, **kwargs)
 
@@ -90,85 +95,67 @@ class DiscoverTests(AppleTestCase):
 
 
 class TranscribeTests(AppleTestCase):
-    def test_transcribe_parses_whisper_json_segments(self):
-        audio = self.touch_audio("source.m4a")
-        model = self.make_model()
-        work = self.base / "work"
-        work.mkdir()
+    def engine_writer(self, payload):
+        calls = []
 
         def fake_run(command, timeout):
-            if command[0] == "whisper-cli":
-                output = Path(command[command.index("-of") + 1]).with_suffix(".json")
-                output.write_text(
-                    json.dumps(
-                        {
-                            "transcription": [
-                                {"offsets": {"from": 0}, "text": " hello "},
-                                {"offsets": {"from": 1250}, "text": "world"},
-                                {"offsets": {"from": 2000}, "text": "   "},
-                            ]
-                        }
-                    ),
-                    encoding="utf-8",
-                )
+            calls.append(command)
+            if command[1] == str(apple.ENGINE):
+                out = Path(command[command.index("--out") + 1])
+                out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
-        with mock.patch.object(apple, "run", side_effect=fake_run):
-            self.assertEqual(
-                apple.transcribe(audio, work, model, "ko", 30),
-                [(0, "hello"), (1250, "world")],
-            )
+        return fake_run, calls
 
-    def test_transcribe_rejects_invalid_json_shape_and_timestamps(self):
+    def transcribe(self, payload, language="ko"):
         audio = self.touch_audio("source.m4a")
-        model = self.make_model()
-        work = self.base / "work"
+        work = self.base / ("work-" + str(abs(hash(json.dumps(payload, default=str)))))
         work.mkdir()
+        fake_run, calls = self.engine_writer(payload)
+        with mock.patch.object(apple, "run", side_effect=fake_run):
+            result = apple.transcribe(audio, work, "org/model", language, 30, python="/venv/python")
+        return result, calls
 
-        def fake_run_bad_shape(command, timeout):
-            if command[0] == "whisper-cli":
-                Path(command[command.index("-of") + 1]).with_suffix(".json").write_text(
-                    json.dumps({"text": "no segments"}),
-                    encoding="utf-8",
-                )
+    def test_transcribe_runs_cohere_engine_in_its_venv(self):
+        payload = {"segments": [{"start": 0.0, "text": "안녕하세요.", "words": []}]}
+        result, calls = self.transcribe(payload, language="auto")
 
-        with mock.patch.object(apple, "run", side_effect=fake_run_bad_shape):
-            with self.assertRaisesRegex(ValueError, "전사 결과 형식 오류"):
-                apple.transcribe(audio, work, model, "ko", 30)
+        self.assertEqual(result, [(0, "안녕하세요.")])
+        engine = calls[-1]
+        self.assertEqual(engine[:2], ["/venv/python", str(apple.ENGINE)])
+        self.assertEqual(engine[engine.index("--model") + 1], "org/model")
+        self.assertEqual(engine[engine.index("--language") + 1], "auto")
+        self.assertEqual(calls[0][0], "ffmpeg")
 
-        def fake_run_bad_timestamp(command, timeout):
-            if command[0] == "whisper-cli":
-                Path(command[command.index("-of") + 1]).with_suffix(".json").write_text(
-                    json.dumps({"transcription": [{"offsets": {"from": -1}, "text": "bad"}]}),
-                    encoding="utf-8",
-                )
+    def test_transcribe_splits_segment_into_sentence_lines_by_word_timestamps(self):
+        words = [
+            {"text": "오늘은", "start": 1.04}, {"text": "회의를", "start": 2.0},
+            {"text": "시작합니다.", "start": 3.5}, {"text": "네.", "start": 5.0},
+            {"text": "다음", "start": 6.25}, {"text": "안건은", "start": 7.0},
+            {"text": "무엇이", "start": 7.5}, {"text": "남아", "start": 8.0},
+            {"text": "있나요?", "start": 8.5}, {"text": "마무리", "start": 31.0},
+        ]
+        payload = {"segments": [{"start": 0.0, "text": "unused", "words": words}]}
+        result, _ = self.transcribe(payload)
 
-        with mock.patch.object(apple, "run", side_effect=fake_run_bad_timestamp):
-            with self.assertRaisesRegex(ValueError, "전사 타임스탬프 오류"):
-                apple.transcribe(audio, work, model, "ko", 30)
+        self.assertEqual(result, [
+            (1040, "오늘은 회의를 시작합니다. 네."),
+            (6250, "다음 안건은 무엇이 남아 있나요?"),
+            (31000, "마무리"),
+        ])
 
-    def test_transcribe_rejects_malformed_engine_json_segments(self):
-        audio = self.touch_audio("source.m4a")
-        model = self.make_model()
-
-        for payload in (
-            [],
-            {"transcription": [None]},
-            {"transcription": [{"offsets": {}, "text": 123}]},
-        ):
+    def test_transcribe_rejects_invalid_engine_output(self):
+        for payload in ([], {"text": "no segments"}, {"segments": [None]},
+                        {"segments": [{"start": 0, "text": 123}]},
+                        {"segments": [{"start": 0, "text": "x", "words": [{"text": "x"}]}]}):
             with self.subTest(payload=payload):
-                work = self.base / ("work-" + str(abs(hash(json.dumps(payload, default=str)))))
-                work.mkdir()
+                with self.assertRaisesRegex(ValueError, "전사 결과 형식 오류"):
+                    self.transcribe(payload)
 
-                def fake_run(command, timeout, payload=payload):
-                    if command[0] == "whisper-cli":
-                        Path(command[command.index("-of") + 1]).with_suffix(".json").write_text(
-                            json.dumps(payload),
-                            encoding="utf-8",
-                        )
-
-                with mock.patch.object(apple, "run", side_effect=fake_run):
-                    with self.assertRaisesRegex(ValueError, "전사 결과 형식 오류"):
-                        apple.transcribe(audio, work, model, "ko", 30)
+    def test_transcribe_rejects_negative_timestamps_and_empty_result(self):
+        with self.assertRaisesRegex(ValueError, "전사 타임스탬프 오류"):
+            self.transcribe({"segments": [{"start": -1, "text": "bad", "words": []}]})
+        with self.assertRaisesRegex(ValueError, "인식된 음성이 없습니다"):
+            self.transcribe({"segments": [{"start": 0, "text": "   ", "words": []}]})
 
 
 class SyncTests(AppleTestCase):
@@ -298,15 +285,30 @@ class SyncTests(AppleTestCase):
                 self.sync([audio], out=out)
         self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["version"], 2)
 
-    def test_sync_rejects_missing_model_and_tools(self):
+    def test_sync_rejects_missing_engine_python_and_tools(self):
         audio = self.touch_audio("memo.m4a")
-        with self.assertRaisesRegex(ValueError, "로컬 모델 없음"):
-            apple.sync([audio], self.base / "out", self.base / "missing-model", settle=0)
+        with self.assertRaisesRegex(ValueError, "전사 엔진 Python 없음"):
+            apple.sync([audio], self.base / "out", "org/model", settle=0,
+                       python=self.base / "missing-python")
 
-        model = self.make_model()
         with mock.patch.object(apple.shutil, "which", return_value=None):
             with self.assertRaisesRegex(ValueError, "ffmpeg 설치 필요"):
-                apple.sync([audio], self.base / "out", model, settle=0)
+                apple.sync([audio], self.base / "out", "org/model", settle=0,
+                           python=self.make_python())
+
+    def test_sync_records_engine_and_retranscribes_when_engine_changes(self):
+        audio = self.touch_audio("memo.m4a")
+        out = self.base / "out"
+
+        with mock.patch.object(apple, "transcribe", side_effect=[[(0, "첫째")], [(0, "둘째")]]) as transcribe:
+            first = self.sync([audio], out=out, model="org/model-a")
+            second = self.sync([audio], out=out, model="org/model-b")
+
+        self.assertEqual(transcribe.call_count, 2)
+        text = Path(second["imported"][0]).read_text(encoding="utf-8")
+        self.assertIn('transcriber: "cohere-transcribe-2"', text)
+        self.assertIn('model: "org/model-b"', text)
+        self.assertIn("둘째", text)
 
     def test_sync_lock_prevents_concurrent_runs(self):
         audio = self.touch_audio("memo.m4a")

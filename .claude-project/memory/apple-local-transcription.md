@@ -5,8 +5,9 @@ type: project
 created: 2026-09-14
 ---
 
-Apple uses local whisper.cpp through `scripts/sources/apple/import.py`. Configuration
-comes from `APPLE_STT_INPUT`, `APPLE_STT_OUT`, `APPLE_STT_MODEL` or CLI options;
+Apple uses local Cohere Transcribe 2 (MLX, since v0.4.0 2026-12-09; replaced whisper.cpp) through
+`scripts/sources/apple/import.py`, which runs `cohere_engine.py` in the mlx-audio venv. Configuration
+comes from `APPLE_STT_INPUT`, `APPLE_STT_OUT`, `APPLE_STT_MODEL`, `APPLE_STT_PYTHON` or CLI options;
 the adapter does not automatically load `.env`.
 
 **Why:** Recording privacy and reproducible local operation without an account or remote STT service.

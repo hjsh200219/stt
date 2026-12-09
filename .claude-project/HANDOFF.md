@@ -7,7 +7,7 @@ summary: Apple Voice Memos local transcription added in v0.3.0.
 ## Session Digest
 
 Added Apple Voice Memos/exported audio import alongside Clova Note. Audio is
-transcribed locally using whisper.cpp and ffmpeg; source files and Apple DBs are not modified.
+transcribed locally using ffmpeg and (since v0.4.0, 2026-12-09) Cohere Transcribe 2 on MLX — whisper.cpp was replaced; source files and Apple DBs are not modified.
 Feature commit: `47f8dd2`.
 
 ## Progress

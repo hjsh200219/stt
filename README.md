@@ -6,7 +6,7 @@
 | 소스 | 처리 방식 | 필요한 준비 |
 |---|---|---|
 | 클로바노트 | 서비스에 이미 생성된 전사·화자 구분을 가져오기 | 네이버 로그인·클로바노트 노트 |
-| Apple 음성 메모 / 내보낸 음성 파일 | whisper.cpp로 이 Mac에서 새로 전사 | 로컬 녹음·ffmpeg·whisper-cli·GGML 모델 |
+| Apple 음성 메모 / 내보낸 음성 파일 | Cohere Transcribe 2(MLX)로 이 Mac에서 새로 전사 | Apple Silicon Mac·로컬 녹음·ffmpeg·mlx-audio 전용 venv |
 
 Apple 전사는 녹음을 외부로 업로드하지 않습니다. **플러그인 설치만으로 전사 엔진과 모델까지 설치되지는 않습니다.**
 
@@ -129,28 +129,26 @@ python3 scripts/sources/clovanote/login.py --auto    # 2) 이후 무인
 - 크리덴셜(`.env`)·세션·프로필은 커밋 금지(`.gitignore` 처리 + `CLOVANOTE_HOME` 은 repo 밖).
 - 새 소스 추가: `scripts/sources/<source>/` 어댑터 + `skills/<source>/SKILL.md`.
 
-## Apple 음성 메모 (v0.3.0)
+## Apple 음성 메모 (v0.4.0)
 
 `/stt:apple`은 Mac으로 다운로드된 음성 메모 또는 내보낸 음성 파일을
-**로컬 whisper.cpp**로 전사한다. 원본/Apple DB는 읽기 전용이며 녹음을 외부로 전송하지 않는다.
-별도 Python 패키지는 필요 없다. macOS 대상이며 Python 3.10 이상을 권장한다.
+**로컬 Cohere Transcribe 2**(2B, Apache 2.0, MLX)로 전사한다. 원본/Apple DB는 읽기 전용이며 녹음을 외부로 전송하지 않는다.
+v0.4.0에서 whisper.cpp를 대체했다. `import.py`는 표준 라이브러리만 쓰고, 전사는 mlx-audio가 설치된 전용 venv의
+`cohere_engine.py`가 맡는다. Apple Silicon Mac 전용이다.
 
 ### 최초 설치 (Mac)
 
 ```bash
-HOMEBREW_NO_INSTALL_CLEANUP=1 brew install whisper.cpp ffmpeg
-mkdir -p ~/.local/share/stt/models
-curl -fL --retry 2 -o ~/.local/share/stt/models/ggml-small.bin.part \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin
+brew install ffmpeg uv
+uv venv --python 3.12 ~/.local/share/stt/venv
+VIRTUAL_ENV=~/.local/share/stt/venv uv pip install "mlx==0.32.4" \
+  "mlx-audio @ git+https://github.com/Neywa-Labs/mlx-audio.git@972abd575e6ac0e52026c4ced37bca1624ca50c7"
 ```
 
-모델은 다국어 `small`(약 488MB, 한국어 지원)이다. 다운로드 파일의 SHA-256을 확인한 뒤
-`.part`를 제거해 `ggml-small.bin`으로 이름을 바꾼다. 이 릴리스에서 검증한 해시:
-`1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b`.
-확인 명령은 `shasum -a 256 ~/.local/share/stt/models/ggml-small.bin.part`이며,
-일치할 때만 `mv -n ~/.local/share/stt/models/ggml-small.bin.part ~/.local/share/stt/models/ggml-small.bin`을 실행한다.
-기존 모델 파일은 덮어쓰지 않는다. 설치 시에만 엔진/모델 다운로드에 네트워크가 필요하다.
-상위 프로젝트: [whisper.cpp](https://github.com/ggml-org/whisper.cpp).
+mlx-audio는 Cohere ASR v2를 지원하는 검증 커밋으로 고정한다. 모델 가중치(기본 5bit, 약 1.9GB)는 첫 전사 때
+Hugging Face 캐시(`~/.cache/huggingface`)로 한 번 내려받는다. 녹음은 업로드하지 않는다.
+상위 프로젝트: [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0),
+MLX 변환 [nativ-community/cohere-transcribe-2.0-5bit](https://huggingface.co/nativ-community/cohere-transcribe-2.0-5bit).
 
 ```bash
 python3 scripts/sources/apple/import.py doctor
@@ -166,16 +164,19 @@ python3 scripts/sources/apple/import.py import --input-dir /path/to/exports --al
 |---|---|
 | `APPLE_STT_INPUT` | 미지정 시 알려진 Mac Voice Memos `Recordings` 경로 탐색 |
 | `APPLE_STT_OUT` | `~/.stt/apple/notes` |
-| `APPLE_STT_MODEL` | `~/.local/share/stt/models/ggml-small.bin` |
+| `APPLE_STT_MODEL` | `nativ-community/cohere-transcribe-2.0-5bit` (HF id 또는 로컬 MLX 폴더. 정밀도 우선이면 `-bf16`, 4.3GB) |
+| `APPLE_STT_PYTHON` | `~/.local/share/stt/venv/bin/python` (mlx-audio 전용 venv) |
 
-- 한국어 기본(`--language ko`), 다국어 자동 감지 `--language auto`.
+- 한국어 기본(`--language ko`), 다국어 자동 감지 `--language auto`(14개 언어).
+- `--mode clean`(기본, 군말·반복 정리) 또는 `--mode verbatim`(들리는 그대로). 엔진·모델·언어·모드가 바뀌면 재전사한다.
+- 줄은 단어 타임스탬프로 문장 단위로 끊고 첫 단어 시각을 붙인다.
 - `.m4a`, `.qta`, `.wav`, `.mp3`, `.aac`, `.aiff`, `.aif`, `.flac`, `.caf` 지원. ffmpeg로 PCM WAV 임시 변환.
 - 원본 변경 시 재전사, 동일 내용 건너뜀, 출력 폴더 단위 잠금, 실패 건 재시도 가능.
 - 수동 수정한 노트는 `--force`여도 덮어쓰지 않는다. 원본 삭제를 Vault에 전파하지 않는다.
 - 처리 이력 `.apple-stt-state.json`과 잠금 파일은 출력 폴더에 둔다. 개인 노트/이력은 public repo에 넣지 않는다.
 - 최근 60초 변경 파일은 녹음/다운로드 중일 수 있어 보류. 완료된 테스트 파일만 `--settle-seconds 0` 사용.
 - 제목은 파일명이고 `file_modified_at`은 파일 수정 시각이다. 실제 녹음일/앱 제목/화자 이름 복원은 아직 지원하지 않는다.
-- 전사에는 타임스탬프가 포함되며 화자 분리·요약은 없다. Whisper 오인식/무음 환각 가능성이 있어 원음 대조 필요.
+- 전사에는 타임스탬프가 포함되며 화자 분리·요약은 없다. 자동 전사라 이름·숫자 오인식 가능성이 있어 원음 대조 필요.
 - Apple 저장 경로는 비공개 구현에 의존한다. 파일이 없으면 음성 메모의 iCloud 동기화/다운로드를 확인하거나 내보낸 파일을 지정한다.
   접근 거부 시에는 실행 앱의 파일 접근 권한을 확인한다. iCloud 계정 로그인이나 설정 변경은 수행하지 않는다.
 
@@ -186,13 +187,13 @@ python3 scripts/sources/apple/import.py import --input-dir /path/to/exports --al
 | 증상 | 확인할 사항 |
 |---|---|
 | 녹음 파일 없음 | Mac 음성 메모에 녹음이 다운로드되었는지 확인. 없으면 내보낸 파일을 `--file`로 지정 |
-| 로컬 모델 없음 / 엔진 설치 필요 | 최초 설치 절차 실행 후 `doctor`로 확인 |
+| 전사 엔진 Python 없음 / `mlx_audio: false` | 최초 설치 절차 실행 후 `doctor`로 확인 |
 | 빈 파일 또는 최근 변경으로 보류 | 녹음·다운로드가 끝난 뒤 최소 60초 후 다시 실행 |
 | 기존 노트 수정으로 저장 거부 | 편집 내용을 보존한 상태입니다. 원본 노트를 덮지 말고 다른 `--out` 폴더에 재전사 |
 | 권한 오류 | 명시한 파일 경로와 실행 앱의 파일 접근 권한 확인 |
 
-회귀 테스트 18개와 한국어 합성 M4A의 로컬 전사·중복 건너뛰기를 확인했습니다.
-동기화된 실제 Apple 음성 메모 `.qta`(약 11분)도 로컬 전사·Markdown 저장·재실행 중복 건너뛰기를 확인했습니다.
+v0.4.0: 회귀 테스트 20개와 실제 한국어 음성 메모 `.m4a`(약 16분, M-시리즈 Mac에서 약 45초)의
+로컬 전사·Markdown 저장·재실행 중복 건너뛰기를 확인했습니다.
 
 ## License
 
