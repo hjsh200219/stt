@@ -28,6 +28,10 @@ MIN_LINE = 15  # chars before a sentence end may close a transcript line
 DEFAULT_OUT = HOME / '.stt/apple/notes'
 
 
+class NoSpeech(ValueError):
+    """The engine heard nothing: remembered per audio hash so it is not retried every run."""
+
+
 def library_roots(home=HOME):
     return [home / p for p in (
         'Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings',
@@ -149,7 +153,7 @@ def transcribe(audio, work, model, language, timeout, python=DEFAULT_PYTHON, mod
             if text:
                 usable.append((int(round(start * 1000)), text))
     if not usable:
-        raise ValueError('인식된 음성이 없습니다; 완료 처리하지 않습니다')
+        raise NoSpeech('인식된 음성이 없습니다')
     return usable
 
 
@@ -193,7 +197,7 @@ def sync(files, out, model, language='ko', timeout=7200, settle=60, force=False,
     if not shutil.which('ffmpeg'):
         raise ValueError('ffmpeg 설치 필요; doctor로 확인하세요')
     signature = f'{TRANSCRIBER}:{model}:{language}:{mode}'
-    results = {'imported': [], 'skipped': [], 'errors': []}
+    results = {'imported': [], 'skipped': [], 'silent': [], 'errors': []}
     with (out / '.apple-stt.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -201,6 +205,7 @@ def sync(files, out, model, language='ko', timeout=7200, settle=60, force=False,
             raise ValueError('동일 출력 폴더의 동기화가 이미 실행 중입니다') from e
         state_path = out / '.apple-stt-state.json'
         state = load_state(state_path)
+        silent = state.setdefault('silent', {})
         for path in files:
             try:
                 stat = path.stat()
@@ -220,6 +225,9 @@ def sync(files, out, model, language='ko', timeout=7200, settle=60, force=False,
                     if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                         raise ValueError('복사 중 원본이 변경되어 보류합니다')
                     # Same audio keeps its note even if the engine changed: old notes stay unless --force.
+                    if not force and silent.get(key) == sha:
+                        results['skipped'].append(str(path))
+                        continue
                     if not force and old and old.get('sha256') == sha and note.exists():
                         results['skipped'].append(str(path))
                         continue
@@ -231,12 +239,19 @@ def sync(files, out, model, language='ko', timeout=7200, settle=60, force=False,
                     if duplicate and not force:
                         results['skipped'].append(str(path))
                         continue
-                    segments = transcribe(snapshot, work, model, language, timeout, python, mode)
+                    try:
+                        segments = transcribe(snapshot, work, model, language, timeout, python, mode)
+                    except NoSpeech:
+                        silent[key] = sha
+                        atomic_write(state_path, json.dumps(state, ensure_ascii=False, indent=2) + '\n')
+                        results['silent'].append(str(path))
+                        continue
                     if (path.stat().st_size, path.stat().st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
                         raise ValueError('전사 중 원본이 변경되어 보류합니다')
                     if note.exists() and (not old or digest(note) != old.get('note_sha256')):
                         raise ValueError('전사 중 기존 노트가 수정되어 덮어쓰지 않습니다')
                     atomic_write(note, render(path, sha, segments, model, language))
+                silent.pop(key, None)
                 state['items'][key] = {'sha256': sha, 'engine': signature, 'note': note.name,
                                        'note_sha256': digest(note)}
                 atomic_write(state_path, json.dumps(state, ensure_ascii=False, indent=2) + '\n')

@@ -171,6 +171,7 @@ python3 scripts/sources/apple/import.py import --input-dir /path/to/exports --al
 - `--mode clean`(기본, 군말·반복 정리) 또는 `--mode verbatim`(들리는 그대로). 엔진·모델·언어·모드만 바뀐 녹음은 기존 노트를 유지한다(다시 받으려면 `--force`).
 - 줄은 단어 타임스탬프로 문장 단위로 끊고 첫 단어 시각을 붙인다.
 - `.m4a`, `.qta`, `.wav`, `.mp3`, `.aac`, `.aiff`, `.aif`, `.flac`, `.caf` 지원. ffmpeg로 PCM WAV 임시 변환.
+- 말이 없는 녹음(무음·0.5초 등)은 노트 없이 `silent`로 기록하고 오디오가 바뀔 때까지 다시 전사하지 않는다.
 - 원본 변경 시 재전사, 동일 내용 건너뜀(다른 경로·다른 맥·옛 엔진으로 만든 노트가 출력 폴더에 있어도 유지, 새로 받으려면 `--force`), 출력 폴더 단위 잠금, 실패 건 재시도 가능.
 - 수동 수정한 노트는 `--force`여도 덮어쓰지 않는다. 원본 삭제를 Vault에 전파하지 않는다.
 - 처리 이력 `.apple-stt-state.json`과 잠금 파일은 출력 폴더에 둔다. 개인 노트/이력은 public repo에 넣지 않는다.

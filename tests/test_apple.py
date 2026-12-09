@@ -353,6 +353,28 @@ class SyncTests(AppleTestCase):
         self.assertEqual(len(list(out.glob("apple-*.md"))), 1)
 
 
+    def test_sync_remembers_silent_recordings_until_audio_changes(self):
+        audio = self.touch_audio("silent.qta", b"hush")
+        out = self.base / "out"
+
+        with mock.patch.object(apple, "transcribe", side_effect=apple.NoSpeech("인식된 음성이 없습니다")) as transcribe:
+            first = self.sync([audio], out=out)
+            second = self.sync([audio], out=out)
+
+        self.assertEqual(first["silent"], [str(audio)])
+        self.assertEqual(first["errors"], [])
+        self.assertEqual(second["skipped"], [str(audio)])
+        self.assertEqual(transcribe.call_count, 1)
+        self.assertEqual(list(out.glob("apple-*.md")), [])
+
+        audio.write_bytes(b"now with speech")
+        old = time.time() - 120
+        os.utime(audio, (old, old))
+        with mock.patch.object(apple, "transcribe", return_value=[(0, "이제 말함")]):
+            third = self.sync([audio], out=out)
+        self.assertEqual(len(third["imported"]), 1)
+
+
 class MainTests(AppleTestCase):
     def test_main_list_prints_metadata_json(self):
         audio = self.touch_audio("memo.m4a")
