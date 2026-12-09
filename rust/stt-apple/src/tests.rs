@@ -229,6 +229,21 @@ fn sync_imports_then_skips_unchanged_audio() {
 }
 
 #[test]
+fn note_header_tells_whether_speaker_labels_were_computed() {
+    let d = Dir::new();
+    let out = d.p("out");
+    let one = |text: &str| Ok(Recognized { words: vec![w(text, 0.0, 1.0)], turns: vec![Turn { start: 0.0, end: 1.0, speaker: 0 }] });
+    let fake = Fake::new(vec![Fake::says("분리 안 함"), one("한 사람"),
+        Ok(Recognized { words: vec![w("가.", 0.0, 1.0), w("나.", 2.0, 3.0)],
+                        turns: vec![Turn { start: 0.0, end: 1.0, speaker: 0 }, Turn { start: 2.0, end: 3.0, speaker: 1 }] })]);
+    let r = run_sync(&[d.audio("a.m4a", b"a"), d.audio("b.m4a", b"b"), d.audio("c.m4a", b"c")], &out, &fake);
+    let head = |i: usize| fs::read_to_string(&r.imported[i]).unwrap();
+    assert!(head(0).contains("화자 표시를 하지 않았습니다"));
+    assert!(head(1).contains("화자는 한 명으로 판단되어"));
+    assert!(head(2).contains("「화자 N」은 목소리로 자동 추정한 표시입니다"));
+}
+
+#[test]
 fn sync_retranscribes_changed_audio_into_same_note() {
     let d = Dir::new();
     let audio = d.audio("memo.m4a", b"first");

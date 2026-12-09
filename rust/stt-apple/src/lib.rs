@@ -409,7 +409,8 @@ impl Diarizer {
         use sherpa_onnx::*;
         let mut config = OfflineSpeakerDiarizationConfig::default();
         config.segmentation.pyannote.model = Some(self.segmentation.to_string_lossy().into());
-        // 0.5 instead of the default 0.1: 5x fewer embedding windows, same speakers (16-min meeting 363s -> 50s).
+        // 0.5 instead of the default 0.1: 5x fewer embedding windows; with CAM++ it was 2-3x faster and kept a
+        // monologue at one voice where 0.1 split it in two (README 「화자 표시 측정」).
         config.segmentation.pyannote.window_shift_ratio = 0.5;
         config.segmentation.num_threads = 4;
         config.embedding.model = Some(self.embedding.to_string_lossy().into());
@@ -487,7 +488,8 @@ fn js(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
 
-pub fn render(logical: &Path, read: &Path, sha: &str, lines: &[(u64, String)], model: &str, language: &str, labelled: bool) -> R<String> {
+/// `speakers`: None when diarization did not run (off or models missing), else the number of voices found.
+pub fn render(logical: &Path, read: &Path, sha: &str, lines: &[(u64, String)], model: &str, language: &str, speakers: Option<usize>) -> R<String> {
     let title = logical.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let modified = iso(fs::metadata(read)?.modified()?);
     let fields = [
@@ -502,7 +504,11 @@ pub fn render(logical: &Path, read: &Path, sha: &str, lines: &[(u64, String)], m
     }
     s += &format!("---\n\n# {}\n\n", title.replace(['\n', '\r'], " "));
     s += "> 로컬 자동 전사입니다. 이름·숫자는 원음과 대조하세요.";
-    s += if labelled { " 「화자 N」은 목소리로 자동 추정한 표시입니다.\n" } else { " 화자는 한 명으로 판단되어 표시하지 않았습니다.\n" };
+    s += match speakers {
+        None => " 화자 표시를 하지 않았습니다(화자 분리 꺼짐).\n",
+        Some(n) if n < 2 => " 화자는 한 명으로 판단되어 표시하지 않았습니다.\n",
+        Some(_) => " 「화자 N」은 목소리로 자동 추정한 표시입니다.\n",
+    };
     s += "> 제목은 파일명 기준이며 파일 수정 시각은 실제 녹음일과 다를 수 있습니다.\n\n## 전사\n\n";
     for (ms, text) in lines {
         let sec = ms / 1000;
@@ -618,8 +624,9 @@ fn import_one(src: &Source, out: &Path, engine: &dyn Engine, opt: &Options, sign
     if note.exists() && !owned(&old)? {
         return err("전사 중 기존 노트가 수정되어 덮어쓰지 않습니다");
     }
-    let labelled = lines.iter().any(|(_, t)| t.starts_with("**화자 "));
-    atomic_write(&note, &render(&src.logical, &src.read, &sha, &lines, &engine.model_name(), &opt.language, labelled)?)?;
+    let speakers = (!recognized.turns.is_empty())
+        .then(|| recognized.turns.iter().map(|t| t.speaker).collect::<std::collections::BTreeSet<_>>().len());
+    atomic_write(&note, &render(&src.logical, &src.read, &sha, &lines, &engine.model_name(), &opt.language, speakers)?)?;
     state.silent.remove(&key);
     state.items.insert(key.clone(), Entry { sha256: sha, engine: signature.into(), note: format!("apple-{key}.md"), note_sha256: digest(&note)? });
     save_state(state_path, state)?;
